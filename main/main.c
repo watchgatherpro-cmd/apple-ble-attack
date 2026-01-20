@@ -14,14 +14,14 @@
 // 必须包含 esp_bt.h 以操作 Controller
 #include "esp_bt.h"
 
-// --- 兼容性宏定义 (防止找不到定义报错) ---
+// --- 兼容性宏定义 ---
 #ifndef ESP_BLE_PWR_TYPE_ADV
 #define ESP_BLE_PWR_TYPE_ADV 0 
 #endif
 #ifndef ESP_PWR_LVL_P9
 #define ESP_PWR_LVL_P9 7
 #endif
-// ---------------------------------------
+// -------------------
 
 // NimBLE Stack
 #include "host/ble_hs.h"
@@ -30,7 +30,6 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 
-// 引入攻击数据包
 #include "devices.h"
 
 static const char *TAG = "EVIL_CONTROL";
@@ -40,18 +39,31 @@ static const char *TAG = "EVIL_CONTROL";
 #define WIFI_PASS      "" // 空密码开放网络
 #define MAX_STA_CONN   4
 #define LED_GPIO       48 // S3 DevKitC-1 默认引脚
-#define ATTACK_DELAY   150 // 给Wi-Fi留出呼吸时间(ms)
+#define ATTACK_DELAY   150 
 // ===========================================
 
+// 全局状态
 static volatile bool is_attacking = false;
+static volatile bool is_led_enabled = true; // 新增：LED 总开关
 static led_strip_handle_t led_strip;
 
-// --- LED 控制 ---
-void set_led_color(uint8_t r, uint8_t g, uint8_t b) {
-    if (led_strip) {
-        led_strip_set_pixel(led_strip, 0, r, g, b);
-        led_strip_refresh(led_strip);
+// --- LED 核心控制 ---
+// 统一管理：根据当前攻击状态和LED开关状态来刷新颜色
+void refresh_led_state(void) {
+    if (!led_strip) return;
+
+    if (!is_led_enabled) {
+        // 如果LED总开关关闭，强制灭灯 (R=0,G=0,B=0)
+        led_strip_set_pixel(led_strip, 0, 0, 0, 0);
+    } else {
+        // 如果LED开启，根据攻击状态显示颜色
+        if (is_attacking) {
+            led_strip_set_pixel(led_strip, 0, 0, 25, 0); // 攻击中：绿色
+        } else {
+            led_strip_set_pixel(led_strip, 0, 15, 0, 15); // 待机中：紫色
+        }
     }
+    led_strip_refresh(led_strip);
 }
 
 void configure_led(void) {
@@ -101,9 +113,8 @@ void perform_advertising_cycle(void) {
     ble_gap_adv_start(BLE_OWN_ADDR_RANDOM, NULL, BLE_HS_FOREVER, &adv_params, NULL, NULL);
 }
 
-// --- HTTP 服务器 (修复版) ---
+// --- HTTP 服务器 ---
 
-// 这里为了防止编译器报错，我将 HTML 每一行都严格对齐了引号
 const char *HTML_PAGE = 
 "<!DOCTYPE html>"
 "<html lang='en'>"
@@ -120,6 +131,7 @@ const char *HTML_PAGE =
     ".btn:active { transform: scale(0.96); }"
     ".btn-on { background: linear-gradient(135deg, #00b09b, #96c93d); color: white; }"
     ".btn-off { background: linear-gradient(135deg, #8e44ad, #c0392b); color: white; }"
+    ".btn-led { background: linear-gradient(135deg, #f39c12, #d35400); color: white; }"
     ".indicator { height: 10px; width: 10px; background-color: #444; border-radius: 50%; display: inline-block; margin-right: 8px; }"
     ".active .indicator { background-color: #00ff00; box-shadow: 0 0 10px #00ff00; }"
 "</style>"
@@ -130,6 +142,7 @@ const char *HTML_PAGE =
         "<div id='status-badge'><span class='indicator'></span><span id='status-text'>CONNECTING...</span></div>"
         "<button class='btn btn-on' onclick=\"sendCommand('on')\">ACTIVATE</button>"
         "<button class='btn btn-off' onclick=\"sendCommand('off')\">STANDBY</button>"
+        "<button id='btn-led' class='btn btn-led' onclick=\"toggleLed()\">LIGHT: ON</button>"
     "</div>"
     "<script>"
         "function updateUI(is_active) {"
@@ -145,14 +158,25 @@ const char *HTML_PAGE =
                 "badge.classList.remove('active');"
             "}"
         "}"
+        "function updateLedBtn(is_on) {"
+            "const btn = document.getElementById('btn-led');"
+            "if(is_on) { btn.innerText = 'LIGHT: ON'; btn.style.opacity = '1'; }"
+            "else { btn.innerText = 'LIGHT: OFF'; btn.style.opacity = '0.5'; }"
+        "}"
         "function sendCommand(cmd) {"
             "fetch('/' + cmd).then(res => {"
                 "if(res.ok) updateUI(cmd === 'on');"
             "}).catch(e => alert('Connection Lost'));"
         "}"
+        "function toggleLed() {"
+            "fetch('/toggle_led').then(res => res.text()).then(state => {"
+                "updateLedBtn(state === '1');"
+            "});"
+        "}"
         "window.onload = function() {"
-            "fetch('/status').then(res => res.text()).then(state => {"
-                "updateUI(state === '1');"
+            "fetch('/status').then(res => res.json()).then(data => {"
+                "updateUI(data.active === 1);"
+                "updateLedBtn(data.led === 1);"
             "});"
         "};"
     "</script>"
@@ -164,15 +188,27 @@ esp_err_t root_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
+// 状态查询接口 (返回 JSON)
 esp_err_t status_handler(httpd_req_t *req) {
-    const char *resp = is_attacking ? "1" : "0";
+    char resp[64];
+    // 格式: {"active": 1, "led": 1}
+    sprintf(resp, "{\"active\": %d, \"led\": %d}", is_attacking ? 1 : 0, is_led_enabled ? 1 : 0);
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+// LED 切换接口
+esp_err_t led_toggle_handler(httpd_req_t *req) {
+    is_led_enabled = !is_led_enabled; // 切换状态
+    refresh_led_state(); // 立即刷新物理灯光
+    const char *resp = is_led_enabled ? "1" : "0";
     httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
 esp_err_t on_handler(httpd_req_t *req) {
     is_attacking = true;
-    set_led_color(0, 25, 0); // 绿灯
+    refresh_led_state();
     ESP_LOGW(TAG, "CMD: ACTIVATE");
     httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
@@ -180,7 +216,7 @@ esp_err_t on_handler(httpd_req_t *req) {
 
 esp_err_t off_handler(httpd_req_t *req) {
     is_attacking = false;
-    set_led_color(15, 0, 15); // 紫灯
+    refresh_led_state();
     ESP_LOGW(TAG, "CMD: STANDBY");
     httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
@@ -194,11 +230,13 @@ void start_webserver(void) {
     if (httpd_start(&server, &config) == ESP_OK) {
         httpd_uri_t uri_root = { .uri = "/", .method = HTTP_GET, .handler = root_handler, .user_ctx = NULL };
         httpd_uri_t uri_status = { .uri = "/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = NULL };
+        httpd_uri_t uri_led = { .uri = "/toggle_led", .method = HTTP_GET, .handler = led_toggle_handler, .user_ctx = NULL };
         httpd_uri_t uri_on = { .uri = "/on", .method = HTTP_GET, .handler = on_handler, .user_ctx = NULL };
         httpd_uri_t uri_off = { .uri = "/off", .method = HTTP_GET, .handler = off_handler, .user_ctx = NULL };
         
         httpd_register_uri_handler(server, &uri_root);
         httpd_register_uri_handler(server, &uri_status);
+        httpd_register_uri_handler(server, &uri_led);
         httpd_register_uri_handler(server, &uri_on);
         httpd_register_uri_handler(server, &uri_off);
         ESP_LOGI(TAG, "UI Server running on port 80");
@@ -233,7 +271,6 @@ void wifi_init_softap(void) {
 
 // --- 核心任务 ---
 void juice_task(void *param) {
-    // 设置最大功率
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
 
     while (1) {
@@ -265,7 +302,8 @@ void app_main(void) {
 
     // 1. 初始化
     configure_led();
-    set_led_color(15, 0, 15); // Standby Purple
+    // 默认开启，刷新状态 (此时攻击为false，所以是紫色)
+    refresh_led_state(); 
 
     // 2. 网络
     wifi_init_softap();
