@@ -36,31 +36,42 @@ static const char *TAG = "EVIL_CONTROL";
 
 // ================= 配置区域 =================
 #define WIFI_SSID      "Evil-Control"
-#define WIFI_PASS      "" // 空密码开放网络
+#define WIFI_PASS      "" 
 #define MAX_STA_CONN   4
-#define LED_GPIO       48 // S3 DevKitC-1 默认引脚
-#define ATTACK_DELAY   150 
+#define LED_GPIO       48 
+
+#define DEFAULT_DELAY  150
+#define MIN_DELAY      20
+#define MAX_DELAY      1000
 // ===========================================
 
 // 全局状态
 static volatile bool is_attacking = false;
-static volatile bool is_led_enabled = true; // 新增：LED 总开关
+static volatile bool is_led_enabled = true; 
+static volatile int  attack_delay_ms = DEFAULT_DELAY; // 固定模式的基准延时
+static volatile bool is_random_mode = false;          // true=随机模式, false=固定模式
+
 static led_strip_handle_t led_strip;
 
 // --- LED 核心控制 ---
-// 统一管理：根据当前攻击状态和LED开关状态来刷新颜色
+// 逻辑：关闭 -> 紫色(待机) -> 绿色(固定攻击) -> 蓝色(随机攻击)
 void refresh_led_state(void) {
     if (!led_strip) return;
 
     if (!is_led_enabled) {
-        // 如果LED总开关关闭，强制灭灯 (R=0,G=0,B=0)
         led_strip_set_pixel(led_strip, 0, 0, 0, 0);
     } else {
-        // 如果LED开启，根据攻击状态显示颜色
-        if (is_attacking) {
-            led_strip_set_pixel(led_strip, 0, 0, 25, 0); // 攻击中：绿色
+        if (!is_attacking) {
+            // 待机：紫色
+            led_strip_set_pixel(led_strip, 0, 15, 0, 15);
         } else {
-            led_strip_set_pixel(led_strip, 0, 15, 0, 15); // 待机中：紫色
+            if (is_random_mode) {
+                // 随机攻击：蓝色 (新需求)
+                led_strip_set_pixel(led_strip, 0, 0, 0, 25);
+            } else {
+                // 固定攻击：绿色
+                led_strip_set_pixel(led_strip, 0, 0, 25, 0);
+            }
         }
     }
     led_strip_refresh(led_strip);
@@ -83,7 +94,7 @@ void configure_led(void) {
 void set_random_mac(void) {
     uint8_t addr[6];
     esp_fill_random(addr, 6);
-    addr[5] |= 0xC0; 
+    addr[0] |= 0xC0; 
     ble_hs_id_set_rnd(addr);
 }
 
@@ -123,49 +134,131 @@ const char *HTML_PAGE =
 "<meta name='viewport' content='width=device-width, initial-scale=1.0, user-scalable=no'>"
 "<title>Evil Controller</title>"
 "<style>"
-    "body { background-color: #121212; color: #ffffff; font-family: sans-serif; margin: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; }"
+    "body { background-color: #121212; color: #ffffff; font-family: sans-serif; margin: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; position: relative; }"
     ".container { text-align: center; width: 90%; max-width: 400px; }"
     "h1 { font-weight: 300; letter-spacing: 2px; margin-bottom: 10px; color: #ccc; }"
     "#status-text { font-size: 14px; color: #666; margin-bottom: 30px; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; }"
     ".btn { display: block; width: 100%; padding: 25px; margin: 15px 0; border: none; border-radius: 16px; font-size: 20px; font-weight: 600; cursor: pointer; transition: all 0.2s ease; box-shadow: 0 4px 15px rgba(0,0,0,0.3); -webkit-tap-highlight-color: transparent; }"
     ".btn:active { transform: scale(0.96); }"
-    ".btn-on { background: linear-gradient(135deg, #00b09b, #96c93d); color: white; }"
-    ".btn-off { background: linear-gradient(135deg, #8e44ad, #c0392b); color: white; }"
-    ".btn-led { background: linear-gradient(135deg, #f39c12, #d35400); color: white; }"
+    /* 颜色定义 */
+    ".btn-fixed { background: linear-gradient(135deg, #00b09b, #96c93d); color: white; }" /* 绿色：固定 */
+    ".btn-rnd { background: linear-gradient(135deg, #2980b9, #6dd5fa); color: white; }"   /* 蓝色：随机 */
+    ".btn-off { background: linear-gradient(135deg, #8e44ad, #c0392b); color: white; }"   /* 紫红：停止 */
+    ".btn-led { background: linear-gradient(135deg, #f39c12, #d35400); color: white; }"   /* 橙色：灯光 */
+    
     ".indicator { height: 10px; width: 10px; background-color: #444; border-radius: 50%; display: inline-block; margin-right: 8px; }"
-    ".active .indicator { background-color: #00ff00; box-shadow: 0 0 10px #00ff00; }"
+    
+    /* 状态指示灯颜色 */
+    ".active-fixed .indicator { background-color: #00ff00; box-shadow: 0 0 10px #00ff00; }"
+    ".active-rnd .indicator { background-color: #00BFFF; box-shadow: 0 0 10px #00BFFF; }"
+    ".standby .indicator { background-color: #9b59b6; box-shadow: 0 0 5px #9b59b6; }"
+
+    ".slider-container { margin: 20px 0; padding: 15px; background: #1e1e1e; border-radius: 12px; }"
+    ".slider-label { display: flex; justify-content: space-between; color: #ccc; font-size: 14px; margin-bottom: 10px; }"
+    "input[type=range] { width: 100%; -webkit-appearance: none; background: transparent; }"
+    "input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; height: 20px; width: 20px; border-radius: 50%; background: #00b09b; margin-top: -8px; }"
+    "input[type=range]::-webkit-slider-runnable-track { width: 100%; height: 4px; background: #444; }"
+
+    /* 语言切换按钮 */
+    ".lang-switch { position: absolute; top: 20px; right: 20px; background: #333; border: 1px solid #555; color: #fff; padding: 5px 10px; border-radius: 8px; cursor: pointer; font-size: 12px; }"
 "</style>"
 "</head>"
 "<body>"
+    "<button class='lang-switch' onclick='toggleLang()'>EN / 中文</button>"
+    
     "<div class='container'>"
-        "<h1>EVIL CONTROL</h1>"
-        "<div id='status-badge'><span class='indicator'></span><span id='status-text'>CONNECTING...</span></div>"
-        "<button class='btn btn-on' onclick=\"sendCommand('on')\">ACTIVATE</button>"
-        "<button class='btn btn-off' onclick=\"sendCommand('off')\">STANDBY</button>"
-        "<button id='btn-led' class='btn btn-led' onclick=\"toggleLed()\">LIGHT: ON</button>"
+        "<h1 data-key='title'>EVIL CONTROL</h1>"
+        "<div id='status-badge' class='standby'><span class='indicator'></span><span id='status-text' data-key='st_standby'>SYSTEM STANDBY</span></div>"
+        
+        "<div class='slider-container'>"
+            "<div class='slider-label'><span data-key='slider_label'>FIXED DELAY (ms)</span><span id='delay-val'>150</span></div>"
+            "<input type='range' id='delay-slider' min='20' max='1000' step='10' value='150' oninput='onSliderChange(this.value)' onchange='sendDelay(this.value)'>"
+        "</div>"
+
+        /* 按钮功能重组：点击直接激活对应模式 */
+        "<button class='btn btn-fixed' onclick=\"sendCommand('start_fixed')\" data-key='btn_fixed'>START FIXED</button>"
+        "<button class='btn btn-rnd' onclick=\"sendCommand('start_rnd')\" data-key='btn_rnd'>START RANDOM</button>"
+        "<button class='btn btn-off' onclick=\"sendCommand('off')\" data-key='btn_stop'>STOP ALL</button>"
+        "<button id='btn-led' class='btn btn-led' onclick=\"toggleLed()\" data-key='btn_led_on'>LIGHT: ON</button>"
     "</div>"
+
     "<script>"
-        "function updateUI(is_active) {"
+        // 语言字典
+        "const dict = {"
+            "'title': {'en': 'EVIL CONTROL', 'zh': '苹果无限弹窗'},"
+            "'st_standby': {'en': 'SYSTEM STANDBY', 'zh': '系统待机中'},"
+            "'st_fixed': {'en': 'FIXED ATTACK ACTIVE', 'zh': '固定延时攻击中'},"
+            "'st_rnd': {'en': 'RANDOM ATTACK ACTIVE', 'zh': '随机延时攻击中'},"
+            "'slider_label': {'en': 'FIXED DELAY (ms)', 'zh': '固定延时周期 (毫秒)'},"
+            "'btn_fixed': {'en': 'START FIXED', 'zh': '启用固定延时'},"
+            "'btn_rnd': {'en': 'START RANDOM', 'zh': '启用随机延时'},"
+            "'btn_stop': {'en': 'STOP ALL', 'zh': '停止所有攻击'},"
+            "'btn_led_on': {'en': 'LIGHT: ON', 'zh': '灯光: 开'},"
+            "'btn_led_off': {'en': 'LIGHT: OFF', 'zh': '灯光: 关'}"
+        "};"
+        
+        "let curLang = 'en';" // 默认英文
+
+        "function toggleLang() {"
+            "curLang = (curLang === 'en') ? 'zh' : 'en';"
+            "applyLang();"
+        "}"
+
+        "function applyLang() {"
+            "document.querySelectorAll('[data-key]').forEach(el => {"
+                "const key = el.getAttribute('data-key');"
+                "if(dict[key]) el.innerText = dict[key][curLang];"
+            "});"
+            // 特殊处理 LED 按钮的状态文字
+            "updateLedBtnText();" 
+        "}"
+
+        // UI 状态更新
+        "function updateUI(active, rnd) {"
             "const text = document.getElementById('status-text');"
             "const badge = document.getElementById('status-badge');"
-            "if(is_active) {"
-                "text.innerText = 'SYSTEM ACTIVE';"
-                "text.style.color = '#00ff00';"
-                "badge.classList.add('active');"
+            
+            "badge.className = '';" // 清除所有类
+            
+            "if(active) {"
+                "if(rnd) {"
+                    "badge.classList.add('active-rnd');"
+                    "text.setAttribute('data-key', 'st_rnd');"
+                "} else {"
+                    "badge.classList.add('active-fixed');"
+                    "text.setAttribute('data-key', 'st_fixed');"
+                "}"
             "} else {"
-                "text.innerText = 'SYSTEM STANDBY';"
-                "text.style.color = '#9b59b6';"
-                "badge.classList.remove('active');"
+                "badge.classList.add('standby');"
+                "text.setAttribute('data-key', 'st_standby');"
             "}"
+            "applyLang();" // 重新应用语言以更新状态文字
         "}"
+
+        "let ledState = true;"
         "function updateLedBtn(is_on) {"
+            "ledState = is_on;"
             "const btn = document.getElementById('btn-led');"
-            "if(is_on) { btn.innerText = 'LIGHT: ON'; btn.style.opacity = '1'; }"
-            "else { btn.innerText = 'LIGHT: OFF'; btn.style.opacity = '0.5'; }"
+            "btn.style.opacity = is_on ? '1' : '0.5';"
+            "updateLedBtnText();"
+        "}"
+
+        "function updateLedBtnText() {"
+            "const btn = document.getElementById('btn-led');"
+            "const key = ledState ? 'btn_led_on' : 'btn_led_off';"
+            "btn.setAttribute('data-key', key);"
+            "btn.innerText = dict[key][curLang];"
+        "}"
+
+        "function onSliderChange(val) {"
+            "document.getElementById('delay-val').innerText = val;"
+        "}"
+        "function sendDelay(val) {"
+            "fetch('/set_delay?val=' + val);"
         "}"
         "function sendCommand(cmd) {"
-            "fetch('/' + cmd).then(res => {"
-                "if(res.ok) updateUI(cmd === 'on');"
+            "fetch('/' + cmd).then(res => res.json()).then(data => {"
+                "updateUI(data.active === 1, data.rnd === 1);"
             "}).catch(e => alert('Connection Lost'));"
         "}"
         "function toggleLed() {"
@@ -175,8 +268,10 @@ const char *HTML_PAGE =
         "}"
         "window.onload = function() {"
             "fetch('/status').then(res => res.json()).then(data => {"
-                "updateUI(data.active === 1);"
+                "updateUI(data.active === 1, data.rnd === 1);"
                 "updateLedBtn(data.led === 1);"
+                "document.getElementById('delay-slider').value = data.delay;"
+                "onSliderChange(data.delay);"
             "});"
         "};"
     "</script>"
@@ -188,42 +283,74 @@ esp_err_t root_handler(httpd_req_t *req) {
     return ESP_OK;
 }
 
-// 状态查询接口 (返回 JSON)
+// 状态查询接口
 esp_err_t status_handler(httpd_req_t *req) {
-    char resp[64];
-    // 格式: {"active": 1, "led": 1}
-    sprintf(resp, "{\"active\": %d, \"led\": %d}", is_attacking ? 1 : 0, is_led_enabled ? 1 : 0);
+    char resp[100];
+    sprintf(resp, "{\"active\": %d, \"led\": %d, \"delay\": %d, \"rnd\": %d}", 
+            is_attacking ? 1 : 0, 
+            is_led_enabled ? 1 : 0,
+            attack_delay_ms,
+            is_random_mode ? 1 : 0);
     httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
-// LED 切换接口
+// 设置固定延时
+esp_err_t delay_handler(httpd_req_t *req) {
+    char buf[32];
+    if (httpd_req_get_url_query_str(req, buf, sizeof(buf)) == ESP_OK) {
+        char val_str[10];
+        if (httpd_query_key_value(buf, "val", val_str, sizeof(val_str)) == ESP_OK) {
+            int new_val = atoi(val_str);
+            if (new_val < MIN_DELAY) new_val = MIN_DELAY;
+            if (new_val > MAX_DELAY) new_val = MAX_DELAY;
+            attack_delay_ms = new_val;
+        }
+    }
+    httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+// 切换 LED
 esp_err_t led_toggle_handler(httpd_req_t *req) {
-    is_led_enabled = !is_led_enabled; // 切换状态
-    refresh_led_state(); // 立即刷新物理灯光
+    is_led_enabled = !is_led_enabled;
+    refresh_led_state();
     const char *resp = is_led_enabled ? "1" : "0";
     httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
-esp_err_t on_handler(httpd_req_t *req) {
+// 启动固定模式
+esp_err_t start_fixed_handler(httpd_req_t *req) {
     is_attacking = true;
-    refresh_led_state();
-    ESP_LOGW(TAG, "CMD: ACTIVATE");
-    httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+    is_random_mode = false; // 关闭随机
+    refresh_led_state(); // 更新为绿色
+    // 返回JSON以便前端更新UI
+    httpd_resp_send(req, "{\"active\": 1, \"rnd\": 0}", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
+// 启动随机模式
+esp_err_t start_rnd_handler(httpd_req_t *req) {
+    is_attacking = true;
+    is_random_mode = true; // 开启随机
+    refresh_led_state(); // 更新为蓝色
+    httpd_resp_send(req, "{\"active\": 1, \"rnd\": 1}", HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+// 停止所有
 esp_err_t off_handler(httpd_req_t *req) {
     is_attacking = false;
-    refresh_led_state();
-    ESP_LOGW(TAG, "CMD: STANDBY");
-    httpd_resp_send(req, "OK", HTTPD_RESP_USE_STRLEN);
+    // 随机模式状态保持不变或复位皆可，这里不影响，因为attacking为false了
+    refresh_led_state(); // 更新为紫色
+    httpd_resp_send(req, "{\"active\": 0, \"rnd\": 0}", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
 void start_webserver(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.max_uri_handlers = 10;
     config.lru_purge_enable = true; 
     httpd_handle_t server = NULL;
 
@@ -231,13 +358,19 @@ void start_webserver(void) {
         httpd_uri_t uri_root = { .uri = "/", .method = HTTP_GET, .handler = root_handler, .user_ctx = NULL };
         httpd_uri_t uri_status = { .uri = "/status", .method = HTTP_GET, .handler = status_handler, .user_ctx = NULL };
         httpd_uri_t uri_led = { .uri = "/toggle_led", .method = HTTP_GET, .handler = led_toggle_handler, .user_ctx = NULL };
-        httpd_uri_t uri_on = { .uri = "/on", .method = HTTP_GET, .handler = on_handler, .user_ctx = NULL };
-        httpd_uri_t uri_off = { .uri = "/off", .method = HTTP_GET, .handler = off_handler, .user_ctx = NULL };
+        httpd_uri_t uri_delay = { .uri = "/set_delay", .method = HTTP_GET, .handler = delay_handler, .user_ctx = NULL };
         
+        // 新的控制接口
+        httpd_uri_t uri_fixed = { .uri = "/start_fixed", .method = HTTP_GET, .handler = start_fixed_handler, .user_ctx = NULL };
+        httpd_uri_t uri_rnd = { .uri = "/start_rnd", .method = HTTP_GET, .handler = start_rnd_handler, .user_ctx = NULL };
+        httpd_uri_t uri_off = { .uri = "/off", .method = HTTP_GET, .handler = off_handler, .user_ctx = NULL };
+
         httpd_register_uri_handler(server, &uri_root);
         httpd_register_uri_handler(server, &uri_status);
         httpd_register_uri_handler(server, &uri_led);
-        httpd_register_uri_handler(server, &uri_on);
+        httpd_register_uri_handler(server, &uri_delay);
+        httpd_register_uri_handler(server, &uri_fixed);
+        httpd_register_uri_handler(server, &uri_rnd);
         httpd_register_uri_handler(server, &uri_off);
         ESP_LOGI(TAG, "UI Server running on port 80");
     }
@@ -269,7 +402,7 @@ void wifi_init_softap(void) {
     ESP_LOGI(TAG, "AP Started: %s", WIFI_SSID);
 }
 
-// --- 核心任务 ---
+// --- 核心任务 (逻辑更新) ---
 void juice_task(void *param) {
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P9);
 
@@ -277,9 +410,22 @@ void juice_task(void *param) {
         if (is_attacking) {
             ble_gap_adv_stop();
             perform_advertising_cycle();
-            vTaskDelay(pdMS_TO_TICKS(ATTACK_DELAY));
+            
+            int wait_ms = 100;
+
+            if (is_random_mode) {
+                // 随机模式：20ms 到 1000ms 之间的随机数
+                // 算法: random % (max - min + 1) + min
+                wait_ms = (esp_random() % (MAX_DELAY - MIN_DELAY + 1)) + MIN_DELAY;
+            } else {
+                // 固定模式：使用全局变量
+                wait_ms = attack_delay_ms;
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
         } else {
-            if (ble_gap_adv_stop() == 0) {
+            if (ble_gap_adv_active()) {
+                ble_gap_adv_stop();
             }
             vTaskDelay(pdMS_TO_TICKS(500));
         }
@@ -300,20 +446,15 @@ void app_main(void) {
         nvs_flash_init();
     }
 
-    // 1. 初始化
     configure_led();
-    // 默认开启，刷新状态 (此时攻击为false，所以是紫色)
-    refresh_led_state(); 
+    refresh_led_state(); // 初始状态
 
-    // 2. 网络
     wifi_init_softap();
     start_webserver();
 
-    // 3. 蓝牙
     nimble_port_init();
     ble_hs_cfg.sync_cb = on_sync;
     nimble_port_freertos_init(ble_host_task);
     
-    // 4. 任务
     xTaskCreate(juice_task, "juice", 4096, NULL, 5, NULL);
 }
