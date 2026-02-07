@@ -16,5 +16,6 @@
     "--query-driver=**",
     "--compile-commands-dir=e:\\esp\\Project\\aht30-s3-n16r8\\build"
   ],
-  "idf.flashType": "UART"
+  "idf.flashType": "UART",
+  "idf.currentSetup": "e:\\esp\\idf\\v5.2.6\\esp-idf"
 }

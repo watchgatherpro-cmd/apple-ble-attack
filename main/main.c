@@ -438,11 +438,31 @@ void juice_task(void *param) {
             }
             
             // 3. 计算延迟
-            int wait_ms;
+             int wait_ms;
+            
+            // 获取当前目标 (需要加锁读取，防止读取时被修改)
+            target_t current_tgt = TARGET_APPLE; // 默认值
+            if (xSemaphoreTake(app_state.config_mutex, 0) == pdTRUE) {
+                current_tgt = app_state.current_target;
+                xSemaphoreGive(app_state.config_mutex);
+            }
+
             if (is_random_mode()) {
-                // 优化的随机延迟范围
-                wait_ms = (esp_random() % 80) + 40; // 40-120ms
+                if (current_tgt == TARGET_APPLE) {
+                    // [Apple 策略] 极速脉冲
+                    // iOS 需要快速切换 MAC 来绕过去重，且处理速度快
+                    // 范围: 40ms - 120ms
+                    wait_ms = (esp_random() % 80) + 40; 
+                } 
+                else {
+                    // [Android/Windows/Samsung 策略] 慢速稳定
+                    // 这些系统需要广播信号保持一段时间才能完成解析和弹窗
+                    // 如果太快(如40ms)，手机还没来得及下载图标，设备就消失了(换MAC了)
+                    // 范围: 200ms - 400ms (既有随机性，又足够长)
+                    wait_ms = (esp_random() % 200) + 200;
+                }
             } else {
+                // 固定模式：完全听从用户设定
                 if (xSemaphoreTake(app_state.config_mutex, 0) == pdTRUE) {
                     wait_ms = app_state.attack_delay_ms;
                     xSemaphoreGive(app_state.config_mutex);
