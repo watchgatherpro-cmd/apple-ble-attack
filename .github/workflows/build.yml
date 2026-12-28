@@ -22,6 +22,7 @@ jobs:
         run: |
           . $IDF_PATH/export.sh
           idf.py set-target esp32s3
+          idf.py fullclean
           idf.py build
           idf.py merge-bin -o merged.bin -f raw
 
