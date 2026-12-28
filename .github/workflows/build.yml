@@ -1,0 +1,41 @@
+name: Build ESP32-S3 Firmware (merged.bin)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4
+
+    steps:
+      - name: Trust workspace
+        working-directory: ${{ github.workspace }}
+        run: git config --global --add safe.directory '*'
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build firmware and merge binary
+        run: |
+          . $IDF_PATH/export.sh
+          idf.py set-target esp32s3
+          idf.py build
+          idf.py merge-bin -o merged.bin -f raw
+
+      - name: Verify merged.bin exists
+        run: |
+          ls -lh build/merged.bin
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-ble-attack-merged
+          path: |
+            build/merged.bin
+            build/bootloader/bootloader.bin
+            build/partition_table/partition-table.bin
+            build/*.bin
+          if-no-files-found: error
